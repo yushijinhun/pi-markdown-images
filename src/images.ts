@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -19,8 +19,18 @@ export interface Raster {
 }
 export type ImageEntry =
   | { status: "pending"; listeners: Set<() => void> }
-  | { status: "ready"; raster: Raster }
-  | { status: "error"; error: string };
+  | { status: "ready"; raster: Raster; version?: string }
+  | { status: "error"; error: string; version?: string };
+
+/** Changes when a local file is rewritten, replaced, created or deleted. */
+function fileVersion(path: string): string {
+  try {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "missing";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code ?? "error";
+  }
+}
 
 export function resolveSource(href: string, cwd: string): ImageSource | undefined {
   if (!href || /[\x00-\x1f\x7f-\x9f]/.test(href)) return undefined;
@@ -152,11 +162,18 @@ async function loadRaster(source: ImageSource, signal: AbortSignal, limits: Imag
   return { base64: png.data, dimensions: pngDimensions };
 }
 
-/** Bounded, deduplicated async loads. Entries remain cached until clear(). */
+/**
+ * Bounded, deduplicated async loads. Entries remain cached until clear(), except that a local
+ * file is loaded again when its stat changes.
+ */
 export class ImageStore {
   private readonly limits: ImageLimits;
   private entries = new Map<string, ImageEntry>();
-  private queue: Array<{ source: ImageSource; entry: Extract<ImageEntry, { status: "pending" }> }> = [];
+  private queue: Array<{
+    source: ImageSource;
+    entry: Extract<ImageEntry, { status: "pending" }>;
+    version?: string;
+  }> = [];
   private controller = new AbortController();
   private active = 0;
   private bytes = 0;
@@ -172,14 +189,20 @@ export class ImageStore {
 
   request(source: ImageSource, onSettled: () => void): ImageEntry | undefined {
     if (this.disposed) return undefined;
+    const version = source.kind === "file" ? fileVersion(source.value) : undefined;
     let entry = this.entries.get(source.key);
+    if (entry && entry.status !== "pending" && entry.version !== version) {
+      if (entry.status === "ready") this.bytes -= entry.raster.base64.length;
+      this.entries.delete(source.key);
+      entry = undefined;
+    }
     if (!entry) {
       // Do not evict visible sources: eviction would cause a load/redraw loop in a
       // transcript with more images than the cache can hold.
       if (this.entries.size >= this.limits.entries) return undefined;
       entry = { status: "pending", listeners: new Set() };
       this.entries.set(source.key, entry);
-      this.queue.push({ source, entry });
+      this.queue.push({ source, entry, version });
     }
     if (entry.status === "pending") entry.listeners.add(onSettled);
     this.pump();
@@ -202,19 +225,19 @@ export class ImageStore {
 
   private pump(): void {
     while (!this.disposed && this.active < this.limits.concurrency && this.queue.length) {
-      const { source, entry } = this.queue.shift()!;
+      const { source, entry, version } = this.queue.shift()!;
       const generation = this.controller;
       const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(this.limits.timeoutMs)]);
       this.active++;
       void loadRaster(source, signal, this.limits).then((raster) => {
         if (generation.signal.aborted) return;
         if (this.bytes + raster.base64.length > this.limits.cacheBytes) throw new Error("Image cache byte limit reached");
-        this.entries.set(source.key, { status: "ready", raster });
+        this.entries.set(source.key, { status: "ready", raster, version });
         this.bytes += raster.base64.length;
       }).catch((error: unknown) => {
         if (generation.signal.aborted) return;
         this.lastError = error instanceof Error ? error.message : String(error);
-        this.entries.set(source.key, { status: "error", error: this.lastError });
+        this.entries.set(source.key, { status: "error", error: this.lastError, version });
       }).finally(() => {
         this.active--;
         if (!generation.signal.aborted) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,28 @@ test("loads actual files and data; rejects missing, oversized and non-image file
     assert.equal((await load(store, "text.png", dir)).status, "error");
     await writeFile(join(dir, "large.png"), Buffer.alloc(1025));
     assert.equal((await load(store, "large.png", dir)).status, "error");
+  } finally { store.dispose(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("changed, replaced and newly created files are loaded again", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-markdown-images-"));
+  const store = new ImageStore();
+  const size = async () => {
+    const entry = await load(store, "plot.png", dir);
+    return entry.status === "ready" ? entry.raster.dimensions : entry.status;
+  };
+  try {
+    assert.equal(await size(), "error");
+    await writeFile(join(dir, "plot.png"), png(120, 80));
+    assert.deepEqual(await size(), { widthPx: 120, heightPx: 80 });
+    const bytes = store.cacheBytes;
+    await writeFile(join(dir, "plot.png"), png(40, 200));
+    assert.deepEqual(await size(), { widthPx: 40, heightPx: 200 });
+    await writeFile(join(dir, "next.png"), png(30, 30));
+    await rename(join(dir, "next.png"), join(dir, "plot.png"));
+    assert.deepEqual(await size(), { widthPx: 30, heightPx: 30 });
+    assert.equal(store.size, 1);
+    assert.ok(store.cacheBytes < bytes, "replaced rasters leave the byte budget");
   } finally { store.dispose(); await rm(dir, { recursive: true, force: true }); }
 });
 

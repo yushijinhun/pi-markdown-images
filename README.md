@@ -47,6 +47,10 @@ Images in rendered Markdown messages appear automatically:
 - Images load asynchronously. Missing files, failed downloads, unsupported
   formats and terminals without image support keep their caption/link. Use
   `/markdown-images status` to see the latest load error.
+- Local files are checked each time their Markdown is rendered. A changed file,
+  or a missing file that is created later, is loaded again, so a later message
+  shows its current content. Earlier messages keep the old image until Pi
+  redraws them, for example after a resize.
 
 The extension respects Pi's `terminal.showImages` and
 `terminal.imageWidthCells` settings, and uses Pi's detected image protocol.
@@ -68,9 +72,9 @@ one-row strip. The extension draws these images one row at a time instead.
 /markdown-images clear
 ```
 
-`clear` cancels pending work and clears cached images/errors, allowing changed
-files or failed URLs to be loaded again. These commands affect the current
-session. Rendering does not change saved messages or model context.
+`clear` cancels pending work and clears cached images/errors, allowing failed
+loads and changed remote images to be loaded again. These commands affect the
+current session. Rendering does not change saved messages or model context.
 
 ### Limits
 
@@ -95,7 +99,8 @@ redraws in WezTerm.
 
 ### Implementation
 
-`src/images.ts` resolves and loads images with bounded caching.
+`src/images.ts` resolves and loads images with bounded caching. A cached local
+file is loaded again when its device, inode, size, mtime or ctime changes.
 `src/markdown-patch.ts` adds reversible hooks to Markdown's token rendering.
 Native Markdown parsing identifies image tokens; invisible layout markers are
 replaced with Pi `Image` component rows after lists/quotes finish wrapping.
